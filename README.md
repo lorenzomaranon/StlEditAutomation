@@ -84,6 +84,8 @@ La **base de impresión** es la cara sobre la que se apoya la pieza (en `templat
 4. inserta `M600` al principio de cada capa de cambio,
 5. te pide dónde guardar el `.gcode`.
 
+Funciona con OrcaSlicer 2.3 y con 2.5 o posterior. Desde la 2.5, Orca empaqueta sus perfiles de sistema en un formato que el programa no puede leer. En ese caso le pasa tus perfiles tal cual y es Orca quien resuelve la herencia; la altura de capa se muestra estimada hasta el primer laminado y desde entonces se usa la real.
+
 La altura de capa y la de la primera capa se toman del perfil de proceso, así que las capas que ves coinciden con las del G-code. La impresora tiene que entender `M600`. En Klipper hace falta una macro `M600`.
 
 La web del móvil permite preparar y ver los cambios de color, pero no lamina.
