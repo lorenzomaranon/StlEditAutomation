@@ -1,6 +1,6 @@
 numpy
 trimesh
-manifold3d
+manifold3d>=3.0,<4  # 4.0 cambió la API (sin FillRule)
 fonttools
 scipy
 networkx
