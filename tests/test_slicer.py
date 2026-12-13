@@ -126,3 +126,76 @@ def test_resolve_and_flatten(tmp_path):
 def test_flag_fractions(fractions, expected):
     g, ins, w = sl.insert_color_changes(fake_gcode(315), [sl.ColorChange(fraction=f) for f in fractions])
     assert [c["layer"] for c in ins] == expected and layer_of_m600(g) == expected and not w
+
+
+# --------------------------------------------------------------------------- #
+# Compatibilidad impresora/proceso con la CLI de OrcaSlicer 2.3.1
+# --------------------------------------------------------------------------- #
+def _write(p, d):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d), encoding="utf-8")
+    return p
+
+
+def _orca_tree(tmp_path):
+    """Instalación de Orca falsa con perfiles de sistema + perfiles de usuario como los del usuario."""
+    prof = tmp_path / "orca" / "resources" / "profiles" / "Artillery"
+    _write(prof / "machine" / "fdm_machine_common.json",
+           {"name": "fdm_machine_common", "from": "system", "type": "machine", "nozzle_diameter": ["0.4"]})
+    _write(prof / "machine" / "Artillery Sidewinder X4 Pro 0.4 nozzle.json",
+           {"name": "Artillery Sidewinder X4 Pro 0.4 nozzle", "inherits": "fdm_machine_common",
+            "from": "system", "type": "machine", "printer_model": "Artillery Sidewinder X4 Pro"})
+    _write(prof / "process" / "fdm_process_common.json",
+           {"name": "fdm_process_common", "from": "system", "type": "process",
+            "layer_height": "0.2", "initial_layer_print_height": "0.2", "wall_loops": "2"})
+    _write(prof / "process" / "0.20mm Standard @Artillery X4Pro 0.4 nozzle.json",
+           {"name": "0.20mm Standard @Artillery X4Pro 0.4 nozzle", "inherits": "fdm_process_common",
+            "from": "system", "type": "process",
+            "compatible_printers": ["Artillery Sidewinder X4 Pro 0.4 nozzle"]})
+    _write(prof / "filament" / "Artillery PETG.json",
+           {"name": "Artillery PETG", "from": "system", "type": "filament", "nozzle_temperature": ["240"]})
+    user = tmp_path / "home" / ".config" / "OrcaSlicer" / "user" / "123"
+    cfg = {
+        "machine": _write(user / "machine" / "Artillery Sidewinder X4 Pro 0.4 nozzle - Copiar.json",
+                          {"name": "Artillery Sidewinder X4 Pro 0.4 nozzle - Copiar", "from": "User",
+                           "inherits": "Artillery Sidewinder X4 Pro 0.4 nozzle"}),
+        "process": _write(user / "process" / "0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO.json",
+                          {"name": "0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO", "from": "User",
+                           "inherits": "0.20mm Standard @Artillery X4Pro 0.4 nozzle", "wall_loops": "3"}),
+        "filament": _write(user / "filament" / "Artillery PETG - 240-85-50%.json",
+                           {"name": "Artillery PETG - 240-85-50%", "from": "User", "inherits": "Artillery PETG"}),
+    }
+    exe = tmp_path / "orca" / "orca-slicer"
+    exe.write_text("#!/bin/sh\nexec " + sys.executable + " " + str(Path(__file__).with_name("fake_orca.py"))
+                   + ' "$@"\n')
+    exe.chmod(0o755)
+    return exe, {k: str(v) for k, v in cfg.items()}
+
+
+def test_system_ancestor(tmp_path):
+    exe, cfg = _orca_tree(tmp_path)
+    idx = sl.PresetIndex([tmp_path / "home" / ".config" / "OrcaSlicer" / "user", exe.parent / "resources" / "profiles"])
+    assert sl.system_ancestor(cfg["machine"], "machine", idx) == "Artillery Sidewinder X4 Pro 0.4 nozzle"
+    # cadena usuario -> usuario -> sistema
+    u2 = _write(tmp_path / "home" / ".config" / "OrcaSlicer" / "user" / "123" / "machine" / "Otra.json",
+                {"name": "Otra", "from": "User", "inherits": "Artillery Sidewinder X4 Pro 0.4 nozzle - Copiar"})
+    assert sl.system_ancestor(u2, "machine", idx) == "Artillery Sidewinder X4 Pro 0.4 nozzle"
+    # el propio perfil es de sistema
+    sysm = exe.parent / "resources" / "profiles" / "Artillery" / "machine" / "Artillery Sidewinder X4 Pro 0.4 nozzle.json"
+    assert sl.system_ancestor(sysm, "machine", idx) == "Artillery Sidewinder X4 Pro 0.4 nozzle"
+    # impresora propia sin padre de sistema
+    solo = _write(tmp_path / "solo.json", {"name": "Solo", "from": "User"})
+    assert sl.system_ancestor(solo, "machine", idx) == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="el orca-slicer falso es un script POSIX")
+def test_slice_mesh_passes_orca_231_compat_check(tmp_path, monkeypatch):
+    import trimesh
+    exe, cfg = _orca_tree(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg["orca"] = str(exe)
+    mesh = trimesh.creation.box(extents=(20, 20, 10))
+    gcode, info = sl.slice_mesh(mesh, None, cfg, [sl.ColorChange(fraction=0.5, color="#ff0000")], None)
+    assert info["layers"] == 50
+    assert [c["layer"] for c in info["changes"]] == [26]
+    assert "print_settings_id = 0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO" in gcode
