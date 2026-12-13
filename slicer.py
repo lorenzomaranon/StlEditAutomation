@@ -189,6 +189,23 @@ def resolve_preset(path: str | Path, ptype: str, index: PresetIndex, _depth: int
     return merged
 
 
+def system_ancestor(path: str | Path, ptype: str, index: PresetIndex) -> str:
+    """Nombre del primer perfil de sistema en la cadena `inherits` (el propio si ya lo es).
+    Es el "nombre de sistema" con el que OrcaSlicer comprueba la compatibilidad."""
+    p: Path | None = Path(path)
+    seen = set()
+    while p is not None and str(p) not in seen:
+        seen.add(str(p))
+        d = _read_json(p)
+        if str(d.get("from", "")).lower() == "system":
+            return d.get("name", p.stem)
+        parent = d.get("inherits")
+        if not parent:
+            return ""
+        p = index.find(parent, ptype)
+    return ""
+
+
 def flatten_preset(path: str | Path, ptype: str, index: PresetIndex) -> dict:
     d = resolve_preset(path, ptype, index)
     out = {k: v for k, v in d.items() if k not in _DROP_KEYS}
@@ -376,10 +393,17 @@ def slice_mesh(mesh, base_normal, cfg: dict, changes: list[ColorChange], predict
     index = PresetIndex.default(orca)
     with tempfile.TemporaryDirectory(prefix="grabadorstl_") as tmp:
         tmp = Path(tmp)
+        flat = {t: flatten_preset(cfg[t], t, index) for t in PRESET_TYPES}
+        # Compatibilidad impresora/proceso: OrcaSlicer 2.3.x exige que `compatible_printers` del
+        # proceso contenga el nombre de sistema de la impresora (su `inherits`).
+        system_printer = system_ancestor(cfg["machine"], "machine", index)
+        flat["machine"]["inherits"] = system_printer
+        flat["process"]["compatible_printers"] = [system_printer]
+        flat["process"]["compatible_printers_condition"] = ""
         files = {}
         for t in PRESET_TYPES:
             files[t] = tmp / f"{t}.json"
-            files[t].write_text(json.dumps(flatten_preset(cfg[t], t, index), ensure_ascii=False), encoding="utf-8")
+            files[t].write_text(json.dumps(flat[t], ensure_ascii=False), encoding="utf-8")
         stl = tmp / "modelo.stl"
         orient_for_print(mesh, base_normal).export(stl)
         out = tmp / "out"
