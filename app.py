@@ -172,14 +172,8 @@ def _slicer_cfg() -> dict:
 
 
 def _heights(cfg: dict) -> dict | None:
-    if not cfg.get("process"):
-        return None
-    try:
-        proc = sl.flatten_preset(cfg["process"], "process", sl.PresetIndex.default(cfg.get("orca") or None))
-    except (ValueError, OSError) as e:
-        return {"error": str(e)}
-    h, h1 = sl.layer_heights(proc)
-    return {"layer_height": h, "first_layer": h1}
+    return sl.preset_heights(cfg.get("process"), sl.PresetIndex.default(cfg.get("orca") or None),
+                             cfg.get("heights_cache"))
 
 
 @app.get("/api/capabilities")
@@ -196,6 +190,7 @@ def get_slicer():
 @app.put("/api/slicer")
 def put_slicer(cfg: dict):
     clean = {k: str(cfg.get(k) or "") for k in ("orca", *sl.PRESET_TYPES)}
+    clean["heights_cache"] = _slicer_cfg().get("heights_cache", {})
     paths.SLICER_CFG.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
     return {"ok": True, "heights": _heights(clean)}
 
@@ -216,9 +211,14 @@ def slice_endpoint(req: SliceRequest):
                               fraction=c.get("fraction"), z=c.get("z"))
                for c in (req.colors or {}).get("changes", [])]
     try:
-        gcode, info = sl.slice_mesh(result, base, _slicer_cfg(), changes, req.predicted_layers)
+        cfg = _slicer_cfg()
+        gcode, info = sl.slice_mesh(result, base, cfg, changes, req.predicted_layers)
     except (RuntimeError, ValueError) as e:
         raise HTTPException(400, str(e))
+    if info.get("heights") and cfg.get("process"):  # recordar las alturas reales para la vista previa
+        cfg.setdefault("heights_cache", {})[cfg["process"]] = {
+            k: info["heights"][k] for k in ("layer_height", "first_layer")}
+        paths.SLICER_CFG.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     last_gcode.update(data=gcode.encode("utf-8"), name=fname + ".gcode")
     info["warnings"] = warnings + info["warnings"]
     info["name"] = fname + ".gcode"

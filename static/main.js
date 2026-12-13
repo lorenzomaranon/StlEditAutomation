@@ -510,13 +510,19 @@ function renderSlicer() {
   applyHeights(heights);
 }
 
+const HEIGHT_NOTES = {
+  profile: "Alturas de capa tomadas del perfil de proceso de OrcaSlicer.",
+  last_slice: "Alturas de capa del último laminado con este perfil.",
+  estimated: "Alturas de capa estimadas: se ajustan solas tras el primer laminado con este perfil.",
+};
+
 function applyHeights(h) {
   const note = document.getElementById("heightsNote");
   if (h && !h.error) {
     const c = colorsCfg();
     c.layer_height = h.layer_height;
     c.first_layer = h.first_layer;
-    note.textContent = "Alturas de capa tomadas del perfil de proceso de OrcaSlicer.";
+    note.textContent = HEIGHT_NOTES[h.source] || HEIGHT_NOTES.profile;
     renderColors();
   } else note.textContent = h?.error ? "⚠ " + h.error : "";
 }
@@ -558,6 +564,7 @@ async function doSlice() {
     const colors = structuredClone(colorsCfg());
     colors.changes = sortedChanges().map((ch) => ({ layer: ch.layer, color: ch.color, fraction: ch.fraction ?? null, z: ch.z }));
     const r = await api.slice({ ...jobs(), faces: currentFaces(), colors, predicted_layers: n });
+    if (r.heights) applyHeights(r.heights); // alturas reales que usó OrcaSlicer
     let msg = `✔ ${r.layers} capas` + (r.time ? ` · ${r.time}` : "") + (r.grams ? ` · ${r.grams} g` : "")
       + (r.changes.length ? ` · M600 en capa ${r.changes.map((c) => c.layer).join(", ")}` : " · sin cambios de color");
     if (r.warnings?.length) msg += "\n⚠ " + r.warnings.join("\n⚠ ");

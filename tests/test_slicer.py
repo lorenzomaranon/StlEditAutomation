@@ -199,3 +199,68 @@ def test_slice_mesh_passes_orca_231_compat_check(tmp_path, monkeypatch):
     assert info["layers"] == 50
     assert [c["layer"] for c in info["changes"]] == [26]
     assert "print_settings_id = 0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO" in gcode
+
+
+# --------------------------------------------------------------------------- #
+# OrcaSlicer 2.5+: perfiles de sistema empaquetados en <marca>.opc (sin .json)
+# --------------------------------------------------------------------------- #
+def _orca25_tree(tmp_path):
+    """Como _orca_tree, pero los perfiles de sistema salen de la instalación (van al .opc)."""
+    import shutil
+    exe, cfg = _orca_tree(tmp_path)
+    profiles = exe.parent / "resources" / "profiles"
+    system = tmp_path / "opc_contents"
+    shutil.move(str(profiles / "Artillery"), str(system))
+    (profiles / "Artillery").mkdir()
+    (profiles / "Artillery.opc").write_bytes(b"\x00binario")
+    return exe, cfg, system
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="el orca-slicer falso es un script POSIX")
+def test_slice_mesh_orca_25_native_presets(tmp_path, monkeypatch):
+    import trimesh
+    exe, cfg, system = _orca25_tree(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("FAKE_ORCA_SYSTEM", str(system))
+    cfg["orca"] = str(exe)
+    mesh = trimesh.creation.box(extents=(20, 20, 10))
+    gcode, info = sl.slice_mesh(mesh, None, cfg, [sl.ColorChange(fraction=0.5, color="#ff0000")], 40)
+    assert info["preset_mode"] == "native"
+    assert info["layers"] == 50 and [c["layer"] for c in info["changes"]] == [26]
+    assert info["heights"] == {"layer_height": 0.2, "first_layer": 0.2, "source": "last_slice"}
+    assert "print_settings_id = 0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO" in gcode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="el orca-slicer falso es un script POSIX")
+def test_slice_mesh_orca_231_still_flattens(tmp_path, monkeypatch):
+    import trimesh
+    exe, cfg = _orca_tree(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FAKE_ORCA_SYSTEM", raising=False)
+    cfg["orca"] = str(exe)
+    _, info = sl.slice_mesh(trimesh.creation.box(extents=(20, 20, 10)), None, cfg, [], None)
+    assert info["preset_mode"] == "flatten"
+
+
+def test_preset_heights_fallbacks(tmp_path):
+    exe, cfg = _orca_tree(tmp_path)
+    user_root = tmp_path / "home" / ".config" / "OrcaSlicer" / "user"
+    full = sl.PresetIndex([user_root, exe.parent / "resources" / "profiles"])
+    only_user = sl.PresetIndex([user_root])  # como Orca 2.5: los padres de sistema no se leen
+    proc = cfg["process"]
+    assert sl.preset_heights(proc, full) == {"layer_height": 0.2, "first_layer": 0.2, "source": "profile"}
+    est = sl.preset_heights(proc, only_user)
+    assert est["source"] == "estimated" and est["estimated"] and est["layer_height"] == 0.2
+    cache = {proc: {"layer_height": 0.16, "first_layer": 0.24}}
+    assert sl.preset_heights(proc, only_user, cache)["source"] == "last_slice"
+    assert sl.preset_heights(proc, only_user, cache)["layer_height"] == 0.16
+    own = _write(tmp_path / "own.json", {"name": "Propio", "from": "User", "inherits": "no existe",
+                                         "layer_height": "0.12", "initial_layer_print_height": "0.2"})
+    assert sl.preset_heights(own, only_user, cache) == {"layer_height": 0.12, "first_layer": 0.2, "source": "profile"}
+    assert sl.preset_heights(None, full) is None
+
+
+def test_gcode_config():
+    g = "G1 X1\n; CONFIG_BLOCK_START\n; layer_height = 0.16\n; print_settings_id = Mi perfil\n; CONFIG_BLOCK_END\n"
+    assert sl.gcode_config(g) == {"layer_height": "0.16", "print_settings_id": "Mi perfil"}
+    assert sl.gcode_config("G1 X1\n") == {}

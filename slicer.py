@@ -228,6 +228,60 @@ def layer_heights(process: dict) -> tuple[float, float]:
     return h, h1
 
 
+def gcode_config(gcode: str) -> dict:
+    """Ajustes que usó OrcaSlicer, del bloque `; CONFIG_BLOCK_START … ; CONFIG_BLOCK_END`."""
+    out: dict = {}
+    inside = False
+    for line in gcode.splitlines():
+        t = line.strip()
+        if t == "; CONFIG_BLOCK_START":
+            inside = True
+        elif t == "; CONFIG_BLOCK_END":
+            break
+        elif inside and t.startswith(";") and " = " in t:
+            k, v = t[1:].split(" = ", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _user_chain_values(path: str | Path, ptype: str, index: PresetIndex, keys: tuple[str, ...]) -> dict:
+    """Valores de `keys` en la cadena de perfiles que se puedan leer (sin exigir los de sistema)."""
+    found: dict = {}
+    p: Path | None = Path(path)
+    seen = set()
+    while p is not None and str(p) not in seen:
+        seen.add(str(p))
+        d = _read_json(p)
+        for k in keys:
+            if k not in found and k in d:
+                found[k] = d[k]
+        parent = d.get("inherits")
+        p = index.find(parent, ptype) if parent else None
+    return found
+
+
+def preset_heights(process_path: str | None, index: PresetIndex, cache: dict | None = None) -> dict | None:
+    """Alturas de capa del perfil de proceso para la vista previa.
+    Orden: perfil completo -> valores del propio perfil de usuario -> último laminado -> estimado."""
+    if not process_path:
+        return None
+    try:
+        h, h1 = layer_heights(flatten_preset(process_path, "process", index))
+        return {"layer_height": h, "first_layer": h1, "source": "profile"}
+    except (ValueError, OSError):
+        pass
+    own = _user_chain_values(process_path, "process", index, ("layer_height", "initial_layer_print_height"))
+    cached = (cache or {}).get(str(process_path))
+    if "layer_height" in own and "initial_layer_print_height" in own:
+        h, h1 = layer_heights(own)
+        return {"layer_height": h, "first_layer": h1, "source": "profile"}
+    if cached:
+        return {"layer_height": cached["layer_height"], "first_layer": cached["first_layer"], "source": "last_slice"}
+    h = _num(own.get("layer_height"), 0.2)
+    return {"layer_height": h, "first_layer": _num(own.get("initial_layer_print_height"), h),
+            "source": "estimated", "estimated": True}
+
+
 # --------------------------------------------------------------------------- #
 # Cambios de color en el G-code
 # --------------------------------------------------------------------------- #
@@ -382,6 +436,43 @@ def run_orca(orca_exe: str, stl_path: Path, machine: Path, process: Path, filame
     return gcodes[0]
 
 
+def prepare_presets(cfg: dict, index: PresetIndex, tmp: Path) -> tuple[dict[str, Path], str]:
+    """Perfiles que se pasan a la CLI.
+
+    - "flatten" (OrcaSlicer <= 2.4, perfiles de sistema en .json): se resuelve la herencia aquí y se
+      declara la compatibilidad impresora/proceso que exige la CLI 2.3.x.
+    - "native" (OrcaSlicer 2.5+, perfiles de sistema empaquetados en <marca>.opc): no se pueden leer
+      los padres, pero la propia CLI resuelve `inherits`, así que se pasan los perfiles del usuario.
+    """
+    try:
+        flat = {t: flatten_preset(cfg[t], t, index) for t in PRESET_TYPES}
+    except ValueError:
+        # Copia del perfil del usuario tal cual (con su `inherits`), asegurando `type` y `from`,
+        # que la CLI necesita para saber cómo cargarlo.
+        files = {}
+        for t in PRESET_TYPES:
+            d = _read_json(Path(cfg[t]))
+            if not d:
+                raise ValueError(f"No se pudo leer el perfil {cfg[t]}")
+            d["type"] = t
+            if str(d.get("from", "")).lower() not in ("system", "user"):
+                d["from"] = "User"
+            files[t] = tmp / f"{t}.json"
+            files[t].write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        return files, "native"
+    # Compatibilidad impresora/proceso: OrcaSlicer 2.3.x exige que `compatible_printers` del
+    # proceso contenga el nombre de sistema de la impresora (su `inherits`).
+    system_printer = system_ancestor(cfg["machine"], "machine", index)
+    flat["machine"]["inherits"] = system_printer
+    flat["process"]["compatible_printers"] = [system_printer]
+    flat["process"]["compatible_printers_condition"] = ""
+    files = {}
+    for t in PRESET_TYPES:
+        files[t] = tmp / f"{t}.json"
+        files[t].write_text(json.dumps(flat[t], ensure_ascii=False), encoding="utf-8")
+    return files, "flatten"
+
+
 def slice_mesh(mesh, base_normal, cfg: dict, changes: list[ColorChange], predicted_layers: int | None):
     """Lamina el mesh (ya grabado) con los perfiles de cfg e inserta los M600."""
     orca = cfg.get("orca") or find_orca()
@@ -393,17 +484,7 @@ def slice_mesh(mesh, base_normal, cfg: dict, changes: list[ColorChange], predict
     index = PresetIndex.default(orca)
     with tempfile.TemporaryDirectory(prefix="grabadorstl_") as tmp:
         tmp = Path(tmp)
-        flat = {t: flatten_preset(cfg[t], t, index) for t in PRESET_TYPES}
-        # Compatibilidad impresora/proceso: OrcaSlicer 2.3.x exige que `compatible_printers` del
-        # proceso contenga el nombre de sistema de la impresora (su `inherits`).
-        system_printer = system_ancestor(cfg["machine"], "machine", index)
-        flat["machine"]["inherits"] = system_printer
-        flat["process"]["compatible_printers"] = [system_printer]
-        flat["process"]["compatible_printers_condition"] = ""
-        files = {}
-        for t in PRESET_TYPES:
-            files[t] = tmp / f"{t}.json"
-            files[t].write_text(json.dumps(flat[t], ensure_ascii=False), encoding="utf-8")
+        files, mode = prepare_presets(cfg, index, tmp)
         stl = tmp / "modelo.stl"
         orient_for_print(mesh, base_normal).export(stl)
         out = tmp / "out"
@@ -412,4 +493,9 @@ def slice_mesh(mesh, base_normal, cfg: dict, changes: list[ColorChange], predict
         gcode = gpath.read_text(encoding="utf-8", errors="replace")
     gcode, inserted, warnings = insert_color_changes(gcode, changes, predicted_layers)
     n = len(parse_layers(gcode.splitlines()))
-    return gcode, {"layers": n, "changes": inserted, "warnings": warnings, **gcode_stats(gcode)}
+    info = {"layers": n, "changes": inserted, "warnings": warnings, "preset_mode": mode, **gcode_stats(gcode)}
+    used = gcode_config(gcode)
+    if "layer_height" in used:
+        h, h1 = layer_heights(used)
+        info["heights"] = {"layer_height": h, "first_layer": h1, "source": "last_slice"}
+    return gcode, info
