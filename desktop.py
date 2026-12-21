@@ -76,11 +76,11 @@ class Api:
         self.last_dir = str(path.parent)
         return {"ok": True, "msg": f"G-code guardado en {path}"}
 
-    def pick_file(self, kind: str = "json") -> str | None:
-        """Elegir a mano orca-slicer.exe ('exe') o un perfil .json ('json')."""
+    def pick_exe(self) -> str | None:
+        """Elegir a mano el ejecutable de OrcaSlicer (orca-slicer.exe)."""
         import webview
-        types = ("Programa (*.exe)", "Todos los archivos (*.*)") if kind == "exe" else ("Perfil JSON (*.json)",)
-        res = self.window.create_file_dialog(webview.OPEN_DIALOG, file_types=types)
+        res = self.window.create_file_dialog(webview.OPEN_DIALOG,
+                                             file_types=("Programa (*.exe)", "Todos los archivos (*.*)"))
         if not res:
             return None
         return res if isinstance(res, str) else res[0]

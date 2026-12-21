@@ -1,4 +1,3 @@
-import json
 import sys
 from pathlib import Path
 
@@ -95,29 +94,6 @@ def test_base_rotation(n):
     assert np.allclose(R @ R.T, np.eye(3)) and np.linalg.det(R) == pytest.approx(1)
 
 
-def test_resolve_and_flatten(tmp_path):
-    sysdir = tmp_path / "resources" / "profiles" / "Vendor" / "process"
-    sysdir.mkdir(parents=True)
-    (sysdir / "fdm_process_common.json").write_text(json.dumps(
-        {"name": "fdm_process_common", "type": "process", "from": "system", "layer_height": "0.2",
-         "initial_layer_print_height": "0.2", "wall_loops": "2"}))
-    (sysdir / "0.20mm Standard @Vendor.json").write_text(json.dumps(
-        {"name": "0.20mm Standard @Vendor", "inherits": "fdm_process_common", "from": "system",
-         "wall_loops": "3", "compatible_printers": ["X"]}))
-    user = tmp_path / "user" / "123" / "process"
-    user.mkdir(parents=True)
-    up = user / "Mi perfil.json"
-    up.write_text(json.dumps({"name": "Mi perfil", "inherits": "0.20mm Standard @Vendor",
-                              "from": "User", "layer_height": "0.16"}))
-    idx = sl.PresetIndex([tmp_path / "user", tmp_path / "resources" / "profiles"])
-    flat = sl.flatten_preset(up, "process", idx)
-    assert flat["layer_height"] == "0.16" and flat["wall_loops"] == "3"
-    assert flat["inherits"] == "" and flat["from"] == "User" and flat["type"] == "process"
-    assert "compatible_printers" not in flat
-    assert sl.layer_heights(flat) == (0.16, 0.2)
-    assert sl.list_presets(tmp_path)["process"][0]["name"] == "Mi perfil"
-
-
 @pytest.mark.parametrize("fractions,expected", [
     ((1 / 4, 3 / 4), [79, 237]),   # España
     ((2 / 5,), [127]),             # Portugal
@@ -126,138 +102,6 @@ def test_resolve_and_flatten(tmp_path):
 def test_flag_fractions(fractions, expected):
     g, ins, w = sl.insert_color_changes(fake_gcode(315), [sl.ColorChange(fraction=f) for f in fractions])
     assert [c["layer"] for c in ins] == expected and layer_of_m600(g) == expected and not w
-
-
-# --------------------------------------------------------------------------- #
-# Compatibilidad impresora/proceso con la CLI de OrcaSlicer 2.3.1
-# --------------------------------------------------------------------------- #
-def _write(p, d):
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(d), encoding="utf-8")
-    return p
-
-
-def _orca_tree(tmp_path):
-    """Instalación de Orca falsa con perfiles de sistema + perfiles de usuario como los del usuario."""
-    prof = tmp_path / "orca" / "resources" / "profiles" / "Artillery"
-    _write(prof / "machine" / "fdm_machine_common.json",
-           {"name": "fdm_machine_common", "from": "system", "type": "machine", "nozzle_diameter": ["0.4"]})
-    _write(prof / "machine" / "Artillery Sidewinder X4 Pro 0.4 nozzle.json",
-           {"name": "Artillery Sidewinder X4 Pro 0.4 nozzle", "inherits": "fdm_machine_common",
-            "from": "system", "type": "machine", "printer_model": "Artillery Sidewinder X4 Pro"})
-    _write(prof / "process" / "fdm_process_common.json",
-           {"name": "fdm_process_common", "from": "system", "type": "process",
-            "layer_height": "0.2", "initial_layer_print_height": "0.2", "wall_loops": "2"})
-    _write(prof / "process" / "0.20mm Standard @Artillery X4Pro 0.4 nozzle.json",
-           {"name": "0.20mm Standard @Artillery X4Pro 0.4 nozzle", "inherits": "fdm_process_common",
-            "from": "system", "type": "process",
-            "compatible_printers": ["Artillery Sidewinder X4 Pro 0.4 nozzle"]})
-    _write(prof / "filament" / "Artillery PETG.json",
-           {"name": "Artillery PETG", "from": "system", "type": "filament", "nozzle_temperature": ["240"]})
-    user = tmp_path / "home" / ".config" / "OrcaSlicer" / "user" / "123"
-    cfg = {
-        "machine": _write(user / "machine" / "Artillery Sidewinder X4 Pro 0.4 nozzle - Copiar.json",
-                          {"name": "Artillery Sidewinder X4 Pro 0.4 nozzle - Copiar", "from": "User",
-                           "inherits": "Artillery Sidewinder X4 Pro 0.4 nozzle"}),
-        "process": _write(user / "process" / "0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO.json",
-                          {"name": "0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO", "from": "User",
-                           "inherits": "0.20mm Standard @Artillery X4Pro 0.4 nozzle", "wall_loops": "3"}),
-        "filament": _write(user / "filament" / "Artillery PETG - 240-85-50%.json",
-                           {"name": "Artillery PETG - 240-85-50%", "from": "User", "inherits": "Artillery PETG"}),
-    }
-    exe = tmp_path / "orca" / "orca-slicer"
-    exe.write_text("#!/bin/sh\nexec " + sys.executable + " " + str(Path(__file__).with_name("fake_orca.py"))
-                   + ' "$@"\n')
-    exe.chmod(0o755)
-    return exe, {k: str(v) for k, v in cfg.items()}
-
-
-def test_system_ancestor(tmp_path):
-    exe, cfg = _orca_tree(tmp_path)
-    idx = sl.PresetIndex([tmp_path / "home" / ".config" / "OrcaSlicer" / "user", exe.parent / "resources" / "profiles"])
-    assert sl.system_ancestor(cfg["machine"], "machine", idx) == "Artillery Sidewinder X4 Pro 0.4 nozzle"
-    # cadena usuario -> usuario -> sistema
-    u2 = _write(tmp_path / "home" / ".config" / "OrcaSlicer" / "user" / "123" / "machine" / "Otra.json",
-                {"name": "Otra", "from": "User", "inherits": "Artillery Sidewinder X4 Pro 0.4 nozzle - Copiar"})
-    assert sl.system_ancestor(u2, "machine", idx) == "Artillery Sidewinder X4 Pro 0.4 nozzle"
-    # el propio perfil es de sistema
-    sysm = exe.parent / "resources" / "profiles" / "Artillery" / "machine" / "Artillery Sidewinder X4 Pro 0.4 nozzle.json"
-    assert sl.system_ancestor(sysm, "machine", idx) == "Artillery Sidewinder X4 Pro 0.4 nozzle"
-    # impresora propia sin padre de sistema
-    solo = _write(tmp_path / "solo.json", {"name": "Solo", "from": "User"})
-    assert sl.system_ancestor(solo, "machine", idx) == ""
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="el orca-slicer falso es un script POSIX")
-def test_slice_mesh_passes_orca_231_compat_check(tmp_path, monkeypatch):
-    import trimesh
-    exe, cfg = _orca_tree(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    cfg["orca"] = str(exe)
-    mesh = trimesh.creation.box(extents=(20, 20, 10))
-    gcode, info = sl.slice_mesh(mesh, None, cfg, [sl.ColorChange(fraction=0.5, color="#ff0000")], None)
-    assert info["layers"] == 50
-    assert [c["layer"] for c in info["changes"]] == [26]
-    assert "print_settings_id = 0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO" in gcode
-
-
-# --------------------------------------------------------------------------- #
-# OrcaSlicer 2.5+: perfiles de sistema empaquetados en <marca>.opc (sin .json)
-# --------------------------------------------------------------------------- #
-def _orca25_tree(tmp_path):
-    """Como _orca_tree, pero los perfiles de sistema salen de la instalación (van al .opc)."""
-    import shutil
-    exe, cfg = _orca_tree(tmp_path)
-    profiles = exe.parent / "resources" / "profiles"
-    system = tmp_path / "opc_contents"
-    shutil.move(str(profiles / "Artillery"), str(system))
-    (profiles / "Artillery").mkdir()
-    (profiles / "Artillery.opc").write_bytes(b"\x00binario")
-    return exe, cfg, system
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="el orca-slicer falso es un script POSIX")
-def test_slice_mesh_orca_25_native_presets(tmp_path, monkeypatch):
-    import trimesh
-    exe, cfg, system = _orca25_tree(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("FAKE_ORCA_SYSTEM", str(system))
-    cfg["orca"] = str(exe)
-    mesh = trimesh.creation.box(extents=(20, 20, 10))
-    gcode, info = sl.slice_mesh(mesh, None, cfg, [sl.ColorChange(fraction=0.5, color="#ff0000")], 40)
-    assert info["preset_mode"] == "native"
-    assert info["layers"] == 50 and [c["layer"] for c in info["changes"]] == [26]
-    assert info["heights"] == {"layer_height": 0.2, "first_layer": 0.2, "source": "last_slice"}
-    assert "print_settings_id = 0.20mm Standard @Artillery X4Pro 0.4 nozzle - BUENO" in gcode
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="el orca-slicer falso es un script POSIX")
-def test_slice_mesh_orca_231_still_flattens(tmp_path, monkeypatch):
-    import trimesh
-    exe, cfg = _orca_tree(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("FAKE_ORCA_SYSTEM", raising=False)
-    cfg["orca"] = str(exe)
-    _, info = sl.slice_mesh(trimesh.creation.box(extents=(20, 20, 10)), None, cfg, [], None)
-    assert info["preset_mode"] == "flatten"
-
-
-def test_preset_heights_fallbacks(tmp_path):
-    exe, cfg = _orca_tree(tmp_path)
-    user_root = tmp_path / "home" / ".config" / "OrcaSlicer" / "user"
-    full = sl.PresetIndex([user_root, exe.parent / "resources" / "profiles"])
-    only_user = sl.PresetIndex([user_root])  # como Orca 2.5: los padres de sistema no se leen
-    proc = cfg["process"]
-    assert sl.preset_heights(proc, full) == {"layer_height": 0.2, "first_layer": 0.2, "source": "profile"}
-    est = sl.preset_heights(proc, only_user)
-    assert est["source"] == "estimated" and est["estimated"] and est["layer_height"] == 0.2
-    cache = {proc: {"layer_height": 0.16, "first_layer": 0.24}}
-    assert sl.preset_heights(proc, only_user, cache)["source"] == "last_slice"
-    assert sl.preset_heights(proc, only_user, cache)["layer_height"] == 0.16
-    own = _write(tmp_path / "own.json", {"name": "Propio", "from": "User", "inherits": "no existe",
-                                         "layer_height": "0.12", "initial_layer_print_height": "0.2"})
-    assert sl.preset_heights(own, only_user, cache) == {"layer_height": 0.12, "first_layer": 0.2, "source": "profile"}
-    assert sl.preset_heights(None, full) is None
 
 
 def test_gcode_config():

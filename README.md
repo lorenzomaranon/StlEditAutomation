@@ -77,16 +77,16 @@ En la tarjeta **Colores** eliges el color inicial y añades cambios de filamento
 
 La **base de impresión** es la cara sobre la que se apoya la pieza (en `template.stl`, la cara inclinada con el agujero). Viene detectada; se cambia en *Calibración de caras → Base de impresión → Marcar*.
 
-**Laminar (solo en el programa de Windows)**: en la tarjeta *Laminado (OrcaSlicer)* elige la impresora, el proceso y el filamento. Aparecen tus perfiles de usuario de OrcaSlicer, o puedes elegir otro `.json`. El programa:
+**Laminar (solo en el programa de Windows, requiere OrcaSlicer 2.5 o posterior)**: en la tarjeta *Laminado (OrcaSlicer)* elige la impresora, el proceso y el filamento. Solo aparecen los perfiles que tienes **guardados en OrcaSlicer** (los de `%APPDATA%\OrcaSlicer\user`); si falta alguno, guárdalo en Orca con el icono del disquete. El programa:
 1. graba los textos,
 2. gira la pieza sobre su base,
-3. la lamina con la CLI de OrcaSlicer usando esos perfiles (la herencia de perfiles se resuelve antes de pasárselos),
+3. la lamina con la CLI de OrcaSlicer usando esos mismos perfiles (Orca resuelve sus ajustes heredados igual que en su interfaz),
 4. inserta `M600` al principio de cada capa de cambio,
 5. te pide dónde guardar el `.gcode`.
 
-Funciona con OrcaSlicer 2.3 y con 2.5 o posterior. Desde la 2.5, Orca empaqueta sus perfiles de sistema en un formato que el programa no puede leer. En ese caso le pasa tus perfiles tal cual y es Orca quien resuelve la herencia; la altura de capa se muestra estimada hasta el primer laminado y desde entonces se usa la real.
+Si Orca da un error, se muestra debajo del botón y la salida completa queda en `%APPDATA%\GrabadorSTL\orca.log`.
 
-La altura de capa y la de la primera capa se toman del perfil de proceso, así que las capas que ves coinciden con las del G-code. La impresora tiene que entender `M600`. En Klipper hace falta una macro `M600`.
+La vista previa usa la altura de capa de tu perfil de proceso si la has cambiado ahí; si no, la del último laminado con ese perfil (la primera vez, 0,2 mm estimados). Los cambios hechos con Mitades, Tercios, Cuartos o banderas se calculan siempre sobre las capas reales del G-code. La impresora tiene que entender `M600`. En Klipper hace falta una macro `M600`.
 
 La web del móvil permite preparar y ver los cambios de color, pero no lamina.
 
@@ -116,7 +116,8 @@ Copia cualquier `.ttf`/`.otf` a `fonts/` y aparecerá en el desplegable. Incluid
 - `desktop.py`: arranca el servidor en segundo plano y lo muestra en una ventana nativa (pywebview + Edge WebView2). Es el punto de entrada del `.exe` (`python desktop.py` para probarlo).
 - `static/engrave.js` + `static/api.js`: el mismo motor de grabado en JavaScript (manifold-3d en WebAssembly + opentype.js) para la versión web. Da los mismos resultados que `engrave.py`. `api.js` elige entre el servidor Python y el motor local.
 - `build_web.py`: genera la web estática en `_site/` (la publica `.github/workflows/deploy-pages.yml`).
-- `slicer.py`: perfiles de OrcaSlicer (lectura y resolución de `inherits`), orientación sobre la base, llamada a la CLI e inserción de `M600` en el G-code. `static/layers.js` replica sus fórmulas de capas para la vista previa. Tests en `tests/` (`python -m pytest tests`).
+- `orca.py`: integración con OrcaSlicer 2.5+ (perfiles de usuario y llamada a la CLI).
+- `slicer.py`: orientación sobre la base, capas e inserción de `M600` en el G-code. `static/layers.js` replica sus fórmulas de capas para la vista previa. Tests en `tests/` (`python -m pytest tests`).
 - `paths.py`: rutas de recursos y de datos de usuario (carpeta del proyecto en desarrollo, `%APPDATA%\GrabadorSTL` en el programa instalado).
 - Empaquetado: `GrabadorSTL.spec` (PyInstaller), `installer.iss` (Inno Setup) y `.github/workflows/build-windows.yml` (compilación en GitHub Actions).
 - Para usar otro modelo, sustituye `template.stl` y pulsa *Autodetectar caras* o marca las caras a mano.

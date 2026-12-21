@@ -498,14 +498,21 @@ async function initSlicer() {
 function renderSlicer() {
   const { config: cfg, presets, heights } = slicerState;
   document.getElementById("orcaPath").value = cfg.orca || "";
+  // Solo perfiles de usuario guardados en OrcaSlicer: son los que su CLI sabe resolver.
+  const missing = [];
   for (const t of ["machine", "process", "filament"]) {
     const sel = document.getElementById("sel_" + t);
-    const opts = (presets[t] || []).map((p) => [p.path, p.name]);
-    if (cfg[t] && !opts.some((o) => o[0] === cfg[t])) opts.push([cfg[t], cfg[t].split(/[\\/]/).pop()]);
+    const list = presets[t] || [];
+    if (!list.length) missing.push(PRESET_LABEL[t]);
     sel.innerHTML = `<option value="">— elegir ${PRESET_LABEL[t]} —</option>`
-      + opts.map(([v, n]) => `<option value="${esc(v)}">${esc(n)}</option>`).join("")
-      + `<option value="__pick__">Otro archivo .json…</option>`;
+      + list.map((p) => `<option value="${esc(p.path)}">${esc(p.name)}</option>`).join("");
     sel.value = cfg[t] || "";
+  }
+  const out = document.getElementById("sliceStatus");
+  if (missing.length) {
+    out.className = "warn";
+    out.textContent = `No encuentro perfiles de ${missing.join(", ")} guardados en OrcaSlicer. `
+      + "Guárdalos en OrcaSlicer (icono del disquete junto al perfil) y vuelve a abrir el programa.";
   }
   applyHeights(heights);
 }
@@ -534,13 +541,8 @@ async function saveSlicerCfg() {
 
 for (const t of ["machine", "process", "filament"]) {
   document.getElementById("sel_" + t).addEventListener("change", async (e) => {
-    let v = e.target.value;
-    if (v === "__pick__") {
-      v = (await window.pywebview?.api?.pick_file("json")) || slicerState.config[t] || "";
-    }
-    slicerState.config[t] = v;
+    slicerState.config[t] = e.target.value;
     await saveSlicerCfg();
-    renderSlicer();
   });
 }
 document.getElementById("orcaPath").addEventListener("change", async (e) => {
@@ -548,7 +550,7 @@ document.getElementById("orcaPath").addEventListener("change", async (e) => {
   await saveSlicerCfg();
 });
 document.getElementById("pickOrca").addEventListener("click", async () => {
-  const p = await window.pywebview?.api?.pick_file("exe");
+  const p = await window.pywebview?.api?.pick_exe();
   if (p) { slicerState.config.orca = p; await saveSlicerCfg(); renderSlicer(); }
 });
 
