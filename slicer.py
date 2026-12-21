@@ -1,30 +1,22 @@
-"""Laminado con la CLI de OrcaSlicer e inserción de cambios de color (M600).
+"""Geometría de impresión y post-proceso del G-code.
 
-- Perfiles: se leen los perfiles de usuario de OrcaSlicer y se "aplanan" siguiendo la
-  cadena `inherits` (perfiles de usuario y de sistema), para pasarle a la CLI un JSON
-  completo que no dependa de cómo resuelve la herencia cada versión de Orca.
-- Orientación: el modelo se gira para apoyarlo en la cara "base" (normal -> -Z).
-- Cambios de color: se insertan en el G-code ya laminado, al principio de la capa elegida.
+- Orientación: el modelo se gira para apoyarlo en su cara "base" (normal -> -Z).
+- Capas: fórmulas de la vista previa (las mismas que static/layers.js).
+- Cambios de color: se insertan `M600` en el G-code ya laminado, al principio de la capa elegida.
+
+La llamada a OrcaSlicer está en orca.py.
 """
 from __future__ import annotations
 
-import json
 import math
-import os
 import re
-import subprocess
-import sys
 import tempfile
-import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-PRESET_TYPES = ("machine", "process", "filament")
-_DROP_KEYS = {"inherits", "include", "compatible_printers", "compatible_printers_condition",
-              "compatible_prints", "compatible_prints_condition", "instantiation", "setting_id",
-              "base_id", "is_custom_defined", "version", "renamed_from"}
+import orca
 
 
 # --------------------------------------------------------------------------- #
@@ -65,154 +57,6 @@ def fraction_layer(n_layers: int, fraction: float) -> int:
     return min(n_layers, max(2, math.floor(n_layers * fraction + 1e-9) + 1))
 
 
-# --------------------------------------------------------------------------- #
-# Perfiles de OrcaSlicer
-# --------------------------------------------------------------------------- #
-def orca_data_dir() -> Path | None:
-    cands = []
-    if sys.platform == "win32":
-        cands.append(Path(os.environ.get("APPDATA", "")) / "OrcaSlicer")
-    elif sys.platform == "darwin":
-        cands.append(Path.home() / "Library/Application Support/OrcaSlicer")
-    else:
-        cands.append(Path.home() / ".config/OrcaSlicer")
-    return next((c for c in cands if c.is_dir()), None)
-
-
-def find_orca() -> str | None:
-    cands = []
-    if sys.platform == "win32":
-        for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-            base = os.environ.get(env)
-            if base:
-                cands += [Path(base) / "OrcaSlicer" / "orca-slicer.exe",
-                          Path(base) / "Programs" / "OrcaSlicer" / "orca-slicer.exe"]
-    elif sys.platform == "darwin":
-        cands.append(Path("/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"))
-    else:
-        cands += [Path("/usr/bin/orca-slicer"), Path.home() / "Applications/OrcaSlicer.AppImage"]
-    return next((str(c) for c in cands if c.is_file()), None)
-
-
-def _read_json(p: Path) -> dict:
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-def list_presets(data_dir: Path | None = None) -> dict[str, list[dict]]:
-    """Perfiles de usuario: {"machine": [{"name","path"}], "process": [...], "filament": [...]}"""
-    data_dir = data_dir or orca_data_dir()
-    out: dict[str, list[dict]] = {t: [] for t in PRESET_TYPES}
-    if not data_dir:
-        return out
-    for t in PRESET_TYPES:
-        for p in sorted((data_dir / "user").glob(f"*/{t}/*.json")):
-            d = _read_json(p)
-            if d:
-                out[t].append({"name": d.get("name", p.stem), "path": str(p)})
-    return out
-
-
-@dataclass
-class PresetIndex:
-    """Busca perfiles por nombre en las carpetas de usuario y de sistema de Orca."""
-    roots: list[Path]
-    _cache: dict[tuple[str, str], Path | None] = field(default_factory=dict)
-    _scanned: dict[str, dict[str, Path]] = field(default_factory=dict)
-
-    @classmethod
-    def default(cls, orca_exe: str | None, data_dir: Path | None = None) -> "PresetIndex":
-        roots = []
-        data_dir = data_dir or orca_data_dir()
-        if data_dir:
-            roots += [data_dir / "user", data_dir / "system"]
-        if orca_exe:
-            exe = Path(orca_exe)
-            for r in (exe.parent / "resources" / "profiles", exe.parent.parent / "Resources" / "profiles",
-                      exe.parent / "usr" / "share" / "OrcaSlicer" / "profiles"):
-                roots.append(r)
-        return cls([r for r in roots if r.is_dir()])
-
-    def find(self, name: str, ptype: str) -> Path | None:
-        key = (name, ptype)
-        if key in self._cache:
-            return self._cache[key]
-        hit = None
-        for root in self.roots:  # rápido: el archivo suele llamarse como el perfil
-            for p in root.glob(f"**/{ptype}/**/{glob_escape(name)}.json"):
-                if _read_json(p).get("name", p.stem) == name:
-                    hit = p
-                    break
-            if hit:
-                break
-        if not hit:
-            if ptype not in self._scanned:
-                idx: dict[str, Path] = {}
-                for root in self.roots:
-                    for p in root.glob(f"**/{ptype}/**/*.json"):
-                        n = _read_json(p).get("name")
-                        if n and n not in idx:
-                            idx[n] = p
-                self._scanned[ptype] = idx
-            hit = self._scanned[ptype].get(name)
-        self._cache[key] = hit
-        return hit
-
-
-def glob_escape(s: str) -> str:
-    return re.sub(r"([\[\]\*\?])", r"[\1]", s)
-
-
-def resolve_preset(path: str | Path, ptype: str, index: PresetIndex, _depth: int = 0) -> dict:
-    """Devuelve el perfil completo (herencia resuelta)."""
-    if _depth > 20:
-        raise ValueError("Cadena 'inherits' demasiado larga (¿ciclo?)")
-    data = _read_json(Path(path))
-    if not data:
-        raise ValueError(f"No se pudo leer el perfil {path}")
-    merged: dict = {}
-    parents = []
-    inc = data.get("include")
-    if inc:
-        parents += inc if isinstance(inc, list) else [inc]
-    if data.get("inherits"):
-        parents.append(data["inherits"])
-    for name in parents:
-        pp = index.find(name, ptype)
-        if pp is None:
-            raise ValueError(f"No encuentro el perfil padre '{name}' ({ptype}). "
-                             "Comprueba la ruta de OrcaSlicer.")
-        merged.update(resolve_preset(pp, ptype, index, _depth + 1))
-    merged.update(data)
-    return merged
-
-
-def system_ancestor(path: str | Path, ptype: str, index: PresetIndex) -> str:
-    """Nombre del primer perfil de sistema en la cadena `inherits` (el propio si ya lo es).
-    Es el "nombre de sistema" con el que OrcaSlicer comprueba la compatibilidad."""
-    p: Path | None = Path(path)
-    seen = set()
-    while p is not None and str(p) not in seen:
-        seen.add(str(p))
-        d = _read_json(p)
-        if str(d.get("from", "")).lower() == "system":
-            return d.get("name", p.stem)
-        parent = d.get("inherits")
-        if not parent:
-            return ""
-        p = index.find(parent, ptype)
-    return ""
-
-
-def flatten_preset(path: str | Path, ptype: str, index: PresetIndex) -> dict:
-    d = resolve_preset(path, ptype, index)
-    out = {k: v for k, v in d.items() if k not in _DROP_KEYS}
-    out.update({"type": ptype, "from": "User", "inherits": "", "name": d.get("name", Path(path).stem)})
-    return out
-
-
 def _num(v, default: float) -> float:
     if isinstance(v, list):
         v = v[0] if v else default
@@ -242,44 +86,6 @@ def gcode_config(gcode: str) -> dict:
             k, v = t[1:].split(" = ", 1)
             out[k.strip()] = v.strip()
     return out
-
-
-def _user_chain_values(path: str | Path, ptype: str, index: PresetIndex, keys: tuple[str, ...]) -> dict:
-    """Valores de `keys` en la cadena de perfiles que se puedan leer (sin exigir los de sistema)."""
-    found: dict = {}
-    p: Path | None = Path(path)
-    seen = set()
-    while p is not None and str(p) not in seen:
-        seen.add(str(p))
-        d = _read_json(p)
-        for k in keys:
-            if k not in found and k in d:
-                found[k] = d[k]
-        parent = d.get("inherits")
-        p = index.find(parent, ptype) if parent else None
-    return found
-
-
-def preset_heights(process_path: str | None, index: PresetIndex, cache: dict | None = None) -> dict | None:
-    """Alturas de capa del perfil de proceso para la vista previa.
-    Orden: perfil completo -> valores del propio perfil de usuario -> último laminado -> estimado."""
-    if not process_path:
-        return None
-    try:
-        h, h1 = layer_heights(flatten_preset(process_path, "process", index))
-        return {"layer_height": h, "first_layer": h1, "source": "profile"}
-    except (ValueError, OSError):
-        pass
-    own = _user_chain_values(process_path, "process", index, ("layer_height", "initial_layer_print_height"))
-    cached = (cache or {}).get(str(process_path))
-    if "layer_height" in own and "initial_layer_print_height" in own:
-        h, h1 = layer_heights(own)
-        return {"layer_height": h, "first_layer": h1, "source": "profile"}
-    if cached:
-        return {"layer_height": cached["layer_height"], "first_layer": cached["first_layer"], "source": "last_slice"}
-    h = _num(own.get("layer_height"), 0.2)
-    return {"layer_height": h, "first_layer": _num(own.get("initial_layer_print_height"), h),
-            "source": "estimated", "estimated": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -395,7 +201,7 @@ def gcode_stats(gcode: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Laminado
+# Laminado completo: orientar -> OrcaSlicer -> M600
 # --------------------------------------------------------------------------- #
 def orient_for_print(mesh, base_normal):
     """Copia del mesh girada sobre la base y apoyada en Z=0."""
@@ -408,92 +214,21 @@ def orient_for_print(mesh, base_normal):
     return m
 
 
-def run_orca(orca_exe: str, stl_path: Path, machine: Path, process: Path, filament: Path,
-             out_dir: Path, timeout: int = 600) -> Path:
-    cmd = [orca_exe, "--load-settings", f"{machine};{process}", "--load-filaments", str(filament),
-           "--arrange", "1", "--slice", "0", "--outputdir", str(out_dir), str(stl_path)]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=flags,
-                           encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        raise RuntimeError(f"No encuentro OrcaSlicer en {orca_exe}")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("OrcaSlicer ha tardado demasiado en laminar")
-    gcodes = sorted(out_dir.rglob("*.gcode"))
-    if not gcodes:
-        for z in out_dir.rglob("*.3mf"):
-            with zipfile.ZipFile(z) as zf:
-                names = [n for n in zf.namelist() if n.endswith(".gcode")]
-                if names:
-                    p = out_dir / "plate.gcode"
-                    p.write_bytes(zf.read(sorted(names)[0]))
-                    gcodes = [p]
-                    break
-    if not gcodes:
-        tail = (r.stderr or r.stdout or "").strip().splitlines()[-15:]
-        raise RuntimeError(f"OrcaSlicer no generó G-code (código {r.returncode}).\n" + "\n".join(tail))
-    return gcodes[0]
-
-
-def prepare_presets(cfg: dict, index: PresetIndex, tmp: Path) -> tuple[dict[str, Path], str]:
-    """Perfiles que se pasan a la CLI.
-
-    - "flatten" (OrcaSlicer <= 2.4, perfiles de sistema en .json): se resuelve la herencia aquí y se
-      declara la compatibilidad impresora/proceso que exige la CLI 2.3.x.
-    - "native" (OrcaSlicer 2.5+, perfiles de sistema empaquetados en <marca>.opc): no se pueden leer
-      los padres, pero la propia CLI resuelve `inherits`, así que se pasan los perfiles del usuario.
-    """
-    try:
-        flat = {t: flatten_preset(cfg[t], t, index) for t in PRESET_TYPES}
-    except ValueError:
-        # Copia del perfil del usuario tal cual (con su `inherits`), asegurando `type` y `from`,
-        # que la CLI necesita para saber cómo cargarlo.
-        files = {}
-        for t in PRESET_TYPES:
-            d = _read_json(Path(cfg[t]))
-            if not d:
-                raise ValueError(f"No se pudo leer el perfil {cfg[t]}")
-            d["type"] = t
-            if str(d.get("from", "")).lower() not in ("system", "user"):
-                d["from"] = "User"
-            files[t] = tmp / f"{t}.json"
-            files[t].write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        return files, "native"
-    # Compatibilidad impresora/proceso: OrcaSlicer 2.3.x exige que `compatible_printers` del
-    # proceso contenga el nombre de sistema de la impresora (su `inherits`).
-    system_printer = system_ancestor(cfg["machine"], "machine", index)
-    flat["machine"]["inherits"] = system_printer
-    flat["process"]["compatible_printers"] = [system_printer]
-    flat["process"]["compatible_printers_condition"] = ""
-    files = {}
-    for t in PRESET_TYPES:
-        files[t] = tmp / f"{t}.json"
-        files[t].write_text(json.dumps(flat[t], ensure_ascii=False), encoding="utf-8")
-    return files, "flatten"
-
-
-def slice_mesh(mesh, base_normal, cfg: dict, changes: list[ColorChange], predicted_layers: int | None):
-    """Lamina el mesh (ya grabado) con los perfiles de cfg e inserta los M600."""
-    orca = cfg.get("orca") or find_orca()
-    if not orca:
-        raise RuntimeError("No encuentro OrcaSlicer. Indica la ruta de orca-slicer.exe en Laminado.")
-    for t in PRESET_TYPES:
-        if not cfg.get(t):
-            raise RuntimeError(f"Elige el perfil de {dict(machine='impresora', process='proceso', filament='filamento')[t]}.")
-    index = PresetIndex.default(orca)
+def slice_and_insert(mesh, base_normal, cfg: dict, changes: list[ColorChange],
+                     predicted_layers: int | None, log_path: Path | None = None) -> tuple[str, dict]:
+    """Lamina el mesh (ya grabado) con los perfiles de `cfg` e inserta los cambios de color."""
     with tempfile.TemporaryDirectory(prefix="grabadorstl_") as tmp:
         tmp = Path(tmp)
-        files, mode = prepare_presets(cfg, index, tmp)
         stl = tmp / "modelo.stl"
         orient_for_print(mesh, base_normal).export(stl)
         out = tmp / "out"
         out.mkdir()
-        gpath = run_orca(orca, stl, files["machine"], files["process"], files["filament"], out)
+        presets = {t: cfg.get(t, "") for t in orca.PRESET_TYPES}
+        gpath = orca.slice_stl(cfg.get("orca"), stl, presets, out, log_path=log_path)
         gcode = gpath.read_text(encoding="utf-8", errors="replace")
     gcode, inserted, warnings = insert_color_changes(gcode, changes, predicted_layers)
-    n = len(parse_layers(gcode.splitlines()))
-    info = {"layers": n, "changes": inserted, "warnings": warnings, "preset_mode": mode, **gcode_stats(gcode)}
+    info = {"layers": len(parse_layers(gcode.splitlines())), "changes": inserted,
+            "warnings": warnings, **gcode_stats(gcode)}
     used = gcode_config(gcode)
     if "layer_height" in used:
         h, h1 = layer_heights(used)

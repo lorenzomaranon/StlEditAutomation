@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import engrave as eg
+import orca
 import paths
 import slicer as sl
 
@@ -157,23 +158,31 @@ def generate(req: GenerateRequest):
 
 
 # --------------------------------------------------------------------------- #
-# Laminado con OrcaSlicer y cambios de color
+# Laminado con OrcaSlicer (orca.py) y cambios de color (slicer.py)
 # --------------------------------------------------------------------------- #
-def _slicer_cfg() -> dict:
-    cfg = {}
+ORCA_LOG = paths.DATA / "orca.log"
+
+
+def _load_slicer_cfg() -> dict:
+    """Configuración de laminado guardada: {orca, machine, process, filament, heights_cache}.
+    Los perfiles que ya no son perfiles de usuario de OrcaSlicer se descartan."""
+    cfg: dict = {}
     if paths.SLICER_CFG.exists():
         try:
             cfg = json.loads(paths.SLICER_CFG.read_text(encoding="utf-8"))
         except ValueError:
             cfg = {}
-    if not cfg.get("orca"):
-        cfg["orca"] = sl.find_orca() or ""
-    return cfg
+    presets = orca.list_presets()
+    clean = {"orca": cfg.get("orca") or orca.find_exe() or "",
+             "heights_cache": cfg.get("heights_cache") or {}}
+    for t in orca.PRESET_TYPES:
+        valid = {p["path"] for p in presets[t]}
+        clean[t] = cfg.get(t) if cfg.get(t) in valid else ""
+    return clean
 
 
-def _heights(cfg: dict) -> dict | None:
-    return sl.preset_heights(cfg.get("process"), sl.PresetIndex.default(cfg.get("orca") or None),
-                             cfg.get("heights_cache"))
+def _save_slicer_cfg(cfg: dict) -> None:
+    paths.SLICER_CFG.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 @app.get("/api/capabilities")
@@ -183,16 +192,19 @@ def capabilities():
 
 @app.get("/api/slicer")
 def get_slicer():
-    cfg = _slicer_cfg()
-    return {"config": cfg, "presets": sl.list_presets(), "heights": _heights(cfg)}
+    cfg = _load_slicer_cfg()
+    return {"config": cfg, "presets": orca.list_presets(),
+            "heights": orca.process_heights(cfg["process"], cfg["heights_cache"])}
 
 
 @app.put("/api/slicer")
-def put_slicer(cfg: dict):
-    clean = {k: str(cfg.get(k) or "") for k in ("orca", *sl.PRESET_TYPES)}
-    clean["heights_cache"] = _slicer_cfg().get("heights_cache", {})
-    paths.SLICER_CFG.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
-    return {"ok": True, "heights": _heights(clean)}
+def put_slicer(new: dict):
+    cfg = _load_slicer_cfg()
+    cfg["orca"] = str(new.get("orca") or "")
+    for t in orca.PRESET_TYPES:
+        cfg[t] = str(new.get(t) or "")
+    _save_slicer_cfg(cfg)
+    return {"ok": True, "heights": orca.process_heights(cfg["process"], cfg["heights_cache"])}
 
 
 class SliceRequest(GenerateRequest):
@@ -210,15 +222,14 @@ def slice_endpoint(req: SliceRequest):
     changes = [sl.ColorChange(layer=c.get("layer"), color=c.get("color", "#ffffff"),
                               fraction=c.get("fraction"), z=c.get("z"))
                for c in (req.colors or {}).get("changes", [])]
+    cfg = _load_slicer_cfg()
     try:
-        cfg = _slicer_cfg()
-        gcode, info = sl.slice_mesh(result, base, cfg, changes, req.predicted_layers)
-    except (RuntimeError, ValueError) as e:
+        gcode, info = sl.slice_and_insert(result, base, cfg, changes, req.predicted_layers, log_path=ORCA_LOG)
+    except (orca.OrcaError, ValueError) as e:
         raise HTTPException(400, str(e))
-    if info.get("heights") and cfg.get("process"):  # recordar las alturas reales para la vista previa
-        cfg.setdefault("heights_cache", {})[cfg["process"]] = {
-            k: info["heights"][k] for k in ("layer_height", "first_layer")}
-        paths.SLICER_CFG.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    if info.get("heights"):  # recordar las alturas reales de este proceso para la vista previa
+        cfg["heights_cache"][cfg["process"]] = {k: info["heights"][k] for k in ("layer_height", "first_layer")}
+        _save_slicer_cfg(cfg)
     last_gcode.update(data=gcode.encode("utf-8"), name=fname + ".gcode")
     info["warnings"] = warnings + info["warnings"]
     info["name"] = fname + ".gcode"
